@@ -1,31 +1,36 @@
 "use client"
 
-import { Alert, AlertDescription } from '@/components/ui/alert';
+import MarkdownSourcePane, {
+    LoadedMarkdownSource,
+    MarkdownInputMode,
+} from '@/components/MarkdownSourcePane';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Separator } from '@/components/ui/separator';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Textarea } from '@/components/ui/textarea';
 import { useToast } from "@/hooks/use-toast";
+import {
+    fetchMarkdownFromUrl,
+    formatFileSize,
+    isAbortError,
+    readMarkdownFile,
+} from '@/lib/markdown-import';
 import DOMPurify from 'dompurify';
 import html2canvas from 'html2canvas';
 import {
     Check,
     ChevronDown,
-    Code2,
     Copy,
     Download,
     Eye,
     Github,
     HelpCircle,
-    Info,
     Loader2,
-    Maximize,
-    X
+    Maximize
 } from 'lucide-react';
 import { marked } from 'marked';
 import Image from 'next/image';
@@ -429,6 +434,12 @@ const parseStoredTableMode = (value: string | null): TableMode => {
 
 const MarkdownToMediumConverter: React.FC = () => {
     const [markdown, setMarkdown] = useState<string>('');
+    const [inputMode, setInputMode] = useState<MarkdownInputMode>('write');
+    const [urlInput, setUrlInput] = useState<string>('');
+    const [isFetchingUrl, setIsFetchingUrl] = useState<boolean>(false);
+    const [urlError, setUrlError] = useState<string | null>(null);
+    const [fileError, setFileError] = useState<string | null>(null);
+    const [loadedSource, setLoadedSource] = useState<LoadedMarkdownSource | null>(null);
     const [htmlOutput, setHtmlOutput] = useState<string>('');
     const [mobileTab, setMobileTab] = useState<string>('editor');
     const [wordCount, setWordCount] = useState<number>(0);
@@ -444,7 +455,14 @@ const MarkdownToMediumConverter: React.FC = () => {
     const [tableData, setTableData] = useState<TableData[]>([]);
     const [isPending, startTransition] = useTransition();
     const previewRef = useRef<HTMLDivElement>(null);
+    const fetchAbortRef = useRef<AbortController | null>(null);
     const { toast } = useToast();
+
+    useEffect(() => {
+        return () => {
+            fetchAbortRef.current?.abort();
+        };
+    }, []);
 
     const hasTables = useMemo(
         () => extractTablesFromMarkdown(stripFrontmatter(markdown)).length > 0,
@@ -631,13 +649,137 @@ const MarkdownToMediumConverter: React.FC = () => {
         URL.revokeObjectURL(url);
     }, [htmlOutput]);
 
-    const loadSample = useCallback((): void => {
-        setMarkdown(SAMPLE_MARKDOWN);
+    const cancelUrlFetch = useCallback((): void => {
+        fetchAbortRef.current?.abort();
+        fetchAbortRef.current = null;
+        setIsFetchingUrl(false);
     }, []);
 
-    const clearEditor = useCallback((): void => {
-        setMarkdown('');
+    const handleMarkdownChange = useCallback((value: string): void => {
+        setMarkdown(value);
+        setLoadedSource((prev) => (prev && !prev.edited ? { ...prev, edited: true } : prev));
     }, []);
+
+    const handleUrlInputChange = useCallback((value: string): void => {
+        setUrlInput(value);
+        setUrlError(null);
+    }, []);
+
+    const handleFetchUrl = useCallback(
+        async (urlOverride?: string): Promise<void> => {
+            const targetUrl = (urlOverride ?? urlInput).trim();
+            fetchAbortRef.current?.abort();
+
+            const controller = new AbortController();
+            fetchAbortRef.current = controller;
+            setUrlError(null);
+            setFileError(null);
+            setIsFetchingUrl(true);
+
+            try {
+                const result = await fetchMarkdownFromUrl(targetUrl, controller.signal);
+
+                if (fetchAbortRef.current !== controller) return;
+
+                setMarkdown(result.content);
+                setUrlInput(result.originalUrl);
+                setLoadedSource({
+                    type: 'url',
+                    originalUrl: result.originalUrl,
+                    fetchedUrl: result.fetchedUrl,
+                    label: result.sourceLabel,
+                    wasNormalized: result.wasNormalized,
+                    edited: false,
+                });
+
+                toast({
+                    title: 'Loaded from URL',
+                    description: `Fetched ${result.sourceLabel}. Preview is ready.`,
+                    duration: 3500,
+                });
+            } catch (error) {
+                if (isAbortError(error) || fetchAbortRef.current !== controller) {
+                    return;
+                }
+
+                const message =
+                    error instanceof Error ? error.message : 'Failed to fetch Markdown from URL.';
+                setUrlError(message);
+
+                if (inputMode !== 'url') {
+                    toast({
+                        title: 'Could not fetch URL',
+                        description: message,
+                        variant: 'destructive',
+                        duration: 4500,
+                    });
+                }
+            } finally {
+                if (fetchAbortRef.current === controller) {
+                    fetchAbortRef.current = null;
+                    setIsFetchingUrl(false);
+                }
+            }
+        },
+        [urlInput, inputMode, toast]
+    );
+
+    const handleFileSelected = useCallback(
+        async (file: File): Promise<void> => {
+            cancelUrlFetch();
+            setFileError(null);
+            setUrlError(null);
+
+            try {
+                const result = await readMarkdownFile(file);
+                setMarkdown(result.content);
+                setLoadedSource({
+                    type: 'file',
+                    name: result.fileName,
+                    size: result.size,
+                    edited: false,
+                });
+
+                toast({
+                    title: 'Loaded Markdown file',
+                    description: `${result.fileName} (${formatFileSize(result.size)}) is ready.`,
+                    duration: 3500,
+                });
+            } catch (error) {
+                const message =
+                    error instanceof Error ? error.message : 'Could not read the selected file.';
+                setFileError(message);
+
+                if (inputMode !== 'upload') {
+                    toast({
+                        title: 'Could not load file',
+                        description: message,
+                        variant: 'destructive',
+                        duration: 4500,
+                    });
+                }
+            }
+        },
+        [cancelUrlFetch, inputMode, toast]
+    );
+
+    const loadSample = useCallback((): void => {
+        cancelUrlFetch();
+        setUrlError(null);
+        setFileError(null);
+        setLoadedSource(null);
+        setMarkdown(SAMPLE_MARKDOWN);
+        setInputMode('write');
+    }, [cancelUrlFetch]);
+
+    const clearEditor = useCallback((): void => {
+        cancelUrlFetch();
+        setMarkdown('');
+        setUrlInput('');
+        setUrlError(null);
+        setFileError(null);
+        setLoadedSource(null);
+    }, [cancelUrlFetch]);
 
     // Copy uses stacked plain paragraphs for tables — Medium rejects HTML tables and data: images
     const prepareHtmlForMediumPaste = useCallback(async (content: string): Promise<string> => {
@@ -818,55 +960,35 @@ const MarkdownToMediumConverter: React.FC = () => {
     }, [tableData, toast]);
 
     const editorPane = (
-        <Card className="flex min-h-0 flex-1 flex-col overflow-hidden shadow-sm">
-            <CardHeader className="flex shrink-0 flex-row items-center justify-between space-y-0 border-b px-4 py-3">
-                <CardTitle className="flex items-center gap-2 text-sm font-medium">
-                    <Code2 className="h-4 w-4 text-muted-foreground" />
-                    Markdown
-                </CardTitle>
-                <div className="flex items-center gap-1">
-                    <Button type="button" variant="ghost" size="sm" onClick={loadSample}>
-                        Sample
-                    </Button>
-                    <Button type="button" variant="ghost" size="sm" onClick={clearEditor}>
-                        <X />
-                        Clear
-                    </Button>
-                </div>
-            </CardHeader>
-            <CardContent className="min-h-0 flex-1 p-0">
-                <Textarea
-                    placeholder="Paste or write your Markdown here…"
-                    className="h-full min-h-0 resize-none rounded-none border-0 bg-transparent font-mono text-sm shadow-none focus-visible:ring-0"
-                    value={markdown}
-                    onChange={(e) => setMarkdown(e.target.value)}
-                />
-            </CardContent>
-            {tableTip ? (
-                <CardFooter className="shrink-0 animate-in fade-in slide-in-from-bottom-1 border-t px-4 py-3 duration-200">
-                    <Alert className="w-full py-2">
-                        <Info className="h-4 w-4" />
-                        <AlertDescription className="text-muted-foreground">
-                            {tableTip}{' '}
-                            <button
-                                type="button"
-                                onClick={() => setShowAdvanced(true)}
-                                className="font-medium text-foreground underline-offset-4 transition-colors hover:underline"
-                            >
-                                Change in Advanced
-                            </button>
-                        </AlertDescription>
-                    </Alert>
-                </CardFooter>
-            ) : null}
-        </Card>
+        <MarkdownSourcePane
+            inputMode={inputMode}
+            onInputModeChange={setInputMode}
+            markdown={markdown}
+            wordCount={wordCount}
+            onMarkdownChange={handleMarkdownChange}
+            onLoadSample={loadSample}
+            onClear={clearEditor}
+            urlInput={urlInput}
+            onUrlInputChange={handleUrlInputChange}
+            isFetchingUrl={isFetchingUrl}
+            urlError={urlError}
+            onFetchUrl={handleFetchUrl}
+            onCancelFetch={cancelUrlFetch}
+            fileError={fileError}
+            onFileSelected={handleFileSelected}
+            loadedSource={loadedSource}
+            onDismissSource={() => setLoadedSource(null)}
+            tableTip={tableTip}
+            onOpenAdvanced={() => setShowAdvanced(true)}
+            onViewPreviewMobile={() => setMobileTab('preview')}
+        />
     );
 
     const previewUpdating = isConverting || isPending;
 
     const previewPane = (
         <Card className="flex min-h-0 flex-1 flex-col overflow-hidden shadow-sm transition-shadow duration-200">
-            <CardHeader className="flex shrink-0 flex-row items-center justify-between space-y-0 border-b px-4 py-3">
+            <CardHeader className="flex min-h-[3.25rem] shrink-0 flex-row items-center justify-between space-y-0 border-b px-4 py-2">
                 <CardTitle className="flex items-center gap-2 text-sm font-medium">
                     <Eye className="h-4 w-4 text-muted-foreground" />
                     Preview
@@ -914,7 +1036,7 @@ const MarkdownToMediumConverter: React.FC = () => {
                         </DialogDescription>
                     </DialogHeader>
                     <ol className="list-decimal space-y-3 py-2 pl-5 text-sm text-muted-foreground">
-                        <li>Paste or write your Markdown on the left.</li>
+                        <li>Write Markdown, paste a URL, or upload a file on the left.</li>
                         <li>Check the preview on the right.</li>
                         <li>Click <span className="font-medium text-foreground">Copy for Medium</span>, then paste in Medium.</li>
                     </ol>
@@ -1058,7 +1180,7 @@ const MarkdownToMediumConverter: React.FC = () => {
                         <div className="leading-tight">
                             <h1 className="text-base font-semibold tracking-tight">Markdown2Medium</h1>
                             <p className="hidden text-xs text-muted-foreground sm:block">
-                                Paste Markdown · Copy · Paste into Medium
+                                Write, fetch a URL, or upload a file · Copy into Medium
                             </p>
                         </div>
                     </div>
